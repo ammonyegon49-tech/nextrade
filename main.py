@@ -1141,3 +1141,5 @@ async def request_withdrawal(payload: dict):
     if "notify_admin_new_signup" in globals():
         notify_admin_new_signup(f"[WITHDRAWAL] User #{user_id}", f"{amount} {asset}", destination)
     return {"status": "queued", "message": f"Withdrawal of {amount} {asset} to {destination} is processing."}
+
+from price_oracle import get_consensus_prices as _get_live_prices
