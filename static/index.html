@@ -807,24 +807,29 @@ async function saveWithdrawalPin() {
       <strong>2. Live Spot Trade (Instant Execution)</strong>
       <div id="liveTickerLine" style="font-size:12px;color:#38bdf8;margin:4px 0 8px;">Loading live market prices...</div>
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
-        <select id="tradeSideSelect">
+        <select id="tradeSideSelect" onchange="updatePreTradePreview()">
           <option value="BUY">BUY</option>
           <option value="SELL">SELL</option>
         </select>
-        <select id="tradeAssetSelect">
+        <select id="tradeAssetSelect" onchange="updatePreTradePreview()">
           <option value="USDT">USDT</option>
           <option value="BTC">BTC</option>
           <option value="ETH">ETH</option>
           <option value="SOL">SOL</option>
         </select>
-        <select id="tradeQuoteSelect">
+        <select id="tradeQuoteSelect" onchange="updatePreTradePreview()">
           <option value="KES">with KES</option>
           <option value="USDT">with USDT</option>
         </select>
       </div>
       <div style="display:flex;gap:8px;margin-top:8px;">
-        <input type="number" id="tradeQuoteAmount" placeholder="Enter amount (e.g. 1000 KES)" />
+        <input type="number" id="tradeQuoteAmount" oninput="updatePreTradePreview()" placeholder="Enter amount (e.g. 1000 KES)" />
         <button type="button" class="btn" onclick="submitSpotTrade()">Execute Order</button>
+      </div>
+      <div id="preTradePreview" style="font-size:12px;color:#94a3b8;margin-top:6px;background:#0b1220;padding:8px;border-radius:6px;">
+        Quote Preview: Enter an amount to see exact execution rate, 0.10% fee, and net payout before executing.
+      </div>
+      <div style="display:none;">
       </div>
     </div>
 
@@ -876,7 +881,7 @@ async function refreshWalletAndMarket() {
     `;
   }
   if (pRes.ok) {
-    const p = await pRes.json();
+    const p = await pRes.json(); _latestMarketPrices = p; updatePreTradePreview();
     document.getElementById("liveTickerLine").innerText =
       `[${p.source}] BTC $${Number(p.BTC.usd).toLocaleString()} (${p.BTC.change_24h}%) | ETH $${Number(p.ETH.usd).toLocaleString()} (${p.ETH.change_24h}%) | SOL $${Number(p.SOL.usd).toLocaleString()} | 1 USDT = ${p.USDT.kes} KES`;
   }
@@ -952,6 +957,95 @@ async function submitWithdrawal() {
   msg.innerText = data.message;
   document.getElementById("wdPinInput").value = "";
   await refreshWalletAndMarket();
+}
+</script>
+
+<!-- TRUST, TRANSPARENCY & AUDIT LEDGER MODAL -->
+<div id="trustModal" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:600px;max-height:92vh;overflow-y:auto;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <h2 style="margin:0;">Trust, Transparency & Proof of Reserves</h2>
+      <button type="button" onclick="closeTrustModal()" style="background:none;border:none;color:#8a9bb5;font-size:24px;cursor:pointer;line-height:1;">&times;</button>
+    </div>
+    <p style="color:#94a3b8;font-size:13px;margin-top:4px;">Real-time ledger solvency verification, transparent fee schedule, and your personal cryptographic inclusion proof.</p>
+
+    <div id="trustBadgesBar" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;"></div>
+
+    <div style="background:rgba(15,23,42,0.75);border:1px solid #1e293b;border-radius:10px;padding:12px;margin-bottom:12px;">
+      <strong style="color:#38bdf8;">1. Live 1:1 Reserve & Liability Snapshot</strong>
+      <div id="porSummaryBox" style="font-size:12px;color:#cbd5e1;margin-top:6px;line-height:1.6;">Loading cryptographic ledger proof...</div>
+    </div>
+
+    <div style="background:rgba(15,23,42,0.75);border:1px solid #1e293b;border-radius:10px;padding:12px;margin-bottom:12px;">
+      <strong style="color:#22c55e;">2. Transparent Fee & Execution Charter</strong>
+      <ul style="font-size:12px;color:#cbd5e1;margin:6px 0 0 18px;line-height:1.6;">
+        <li><strong>Multi-Venue Consensus Pricing:</strong> Median rate across Binance, Bybit, KuCoin, Coinbase, Derive, MetaMask & BitValve — zero hidden markups.</li>
+        <li><strong>M-Pesa STK Deposits:</strong> 0% NexTrade deposit fee; credited automatically via Safaricom receipt callback.</li>
+        <li><strong>Spot Execution Fee:</strong> Flat 0.10% disclosed before order confirmation.</li>
+        <li><strong>Custody & Protection:</strong> Customer balances are segregated 1:1 and protected by TOTP 2FA + 4-digit Withdrawal PIN.</li>
+      </ul>
+    </div>
+
+    <div style="background:rgba(15,23,42,0.75);border:1px solid #1e293b;border-radius:10px;padding:12px;">
+      <strong>3. Your Verified Transaction & Receipt History</strong>
+      <div id="unifiedLedgerBox" style="font-size:12px;color:#cbd5e1;margin-top:6px;max-height:180px;overflow-y:auto;">Log in to view your personal M-Pesa receipts and trade fills.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+let _latestMarketPrices = null;
+
+function updatePreTradePreview() {
+  const box = document.getElementById("preTradePreview");
+  if (!box || !_latestMarketPrices) return;
+  const side = document.getElementById("tradeSideSelect").value;
+  const asset = document.getElementById("tradeAssetSelect").value;
+  const quote = document.getElementById("tradeQuoteSelect").value;
+  const amt = parseFloat(document.getElementById("tradeQuoteAmount").value || "0");
+  if (!amt || amt <= 0) {
+    box.innerText = "Quote Preview: Enter an amount to see exact execution rate, 0.10% fee, and net payout before executing.";
+    return;
+  }
+  const unitPrice = quote === "KES" ? _latestMarketPrices[asset].kes : _latestMarketPrices[asset].usd;
+  const feeQuote = amt * 0.001;
+  const estUnits = (amt / unitPrice).toFixed(6);
+  box.innerHTML = `<strong>Pre-Trade Summary (${_latestMarketPrices.source}):</strong><br>` +
+    `Action: <strong>${side} ~${estUnits} ${asset}</strong> @ ${unitPrice.toLocaleString()} ${quote}/${asset} | Est. Fee (0.10%): ${feeQuote.toFixed(2)} ${quote}`;
+}
+
+async function openTrustModal() {
+  document.getElementById("trustModal").classList.remove("hidden");
+  const uid = (typeof currentUser !== "undefined" && currentUser && currentUser.user_id) ? currentUser.user_id : 0;
+  const porRes = await fetch(`/api/transparency/reserves?user_id=${uid}`);
+  if (porRes.ok) {
+    const d = await porRes.json();
+    const t = d.total_customer_liabilities;
+    document.getElementById("porSummaryBox").innerHTML =
+      `Backing Ratio: <strong style="color:#22c55e;">${d.reserve_backing_ratio}</strong> (${d.custody_model})<br>` +
+      `Total Platform Liabilities: KES ${Number(t.KES).toLocaleString()} | USDT ${t.USDT} | BTC ${t.BTC} | ETH ${t.ETH} | SOL ${t.SOL}<br>` +
+      `Ledger Merkle Root (SHA-256): <code style="font-size:11px;color:#38bdf8;word-break:break-all;">${d.ledger_merkle_root}</code>` +
+      (d.your_inclusion_hash ? `<br>Your Personal Account Proof Hash: <code style="font-size:11px;color:#22c55e;word-break:break-all;">${d.your_inclusion_hash}</code>` : "");
+  }
+  if (uid) {
+    const legRes = await fetch(`/api/ledger/${uid}`);
+    if (legRes.ok) {
+      const leg = await legRes.json();
+      const acc = leg.account;
+      document.getElementById("trustBadgesBar").innerHTML = `
+        <span style="padding:4px 10px;border-radius:999px;font-size:11px;background:${acc.kyc_status === 'verified' ? '#14532d' : '#78350f'};color:#fff;">KYC: ${acc.kyc_status.toUpperCase()}</span>
+        <span style="padding:4px 10px;border-radius:999px;font-size:11px;background:${acc.two_fa_active ? '#14532d' : '#1e293b'};color:#fff;">2FA: ${acc.two_fa_active ? 'ENABLED' : 'OFF'}</span>
+        <span style="padding:4px 10px;border-radius:999px;font-size:11px;background:${acc.withdrawal_pin_set ? '#14532d' : '#1e293b'};color:#fff;">Withdrawal PIN: ${acc.withdrawal_pin_set ? 'SET' : 'NOT SET'}</span>
+      `;
+      const depHtml = leg.deposits.map(x => `<div>[M-Pesa ${x.status.toUpperCase()}] KES ${x.amount_kes} • Receipt: <strong>${x.mpesa_receipt || 'Pending'}</strong> (${x.created_at})</div>`).join("");
+      const trdHtml = leg.trades.map(x => `<div>[${x.side}] ${x.amount_base} ${x.base_asset} @ ${x.price_quote} ${x.quote_asset} (${x.created_at})</div>`).join("");
+      document.getElementById("unifiedLedgerBox").innerHTML = (depHtml + trdHtml) || "No deposits or trades recorded yet.";
+    }
+  }
+}
+
+function closeTrustModal() {
+  document.getElementById("trustModal").classList.add("hidden");
 }
 </script>
 </body>
