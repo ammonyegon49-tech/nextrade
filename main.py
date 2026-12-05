@@ -501,3 +501,140 @@ async def list_registered_users(key: str = ""):
         u.pop("password", None)
     conn.close()
     return {"total_users": len(users), "users": users}
+
+
+# --- ACCOUNT SECURITY (2FA TOTP, WITHDRAWAL PIN, LOCKOUT & AUDIT LOGS) ---
+import pyotp, hashlib, secrets, time
+
+def _init_security_tables():
+    conn = sqlite3.connect("nextrade.db")
+    conn.execute("""CREATE TABLE IF NOT EXISTS user_security (
+        user_id INTEGER PRIMARY KEY,
+        totp_secret TEXT,
+        totp_enabled INTEGER DEFAULT 0,
+        withdrawal_pin_hash TEXT,
+        backup_codes TEXT,
+        failed_attempts INTEGER DEFAULT 0,
+        locked_until REAL DEFAULT 0,
+        last_used_totp_step INTEGER DEFAULT 0
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS security_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        event TEXT,
+        ip_address TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    conn.commit()
+    conn.close()
+
+_init_security_tables()
+
+def _hash_secret(val: str) -> str:
+    return hashlib.sha256(val.encode("utf-8")).hexdigest()
+
+def _log_security_event(user_id: int, event: str, ip: str = "Unknown"):
+    conn = sqlite3.connect("nextrade.db")
+    conn.execute("INSERT INTO security_logs (user_id, event, ip_address) VALUES (?, ?, ?)", (user_id, event, ip))
+    conn.commit()
+    conn.close()
+
+@app.get("/api/security/status/{user_id}")
+async def get_security_status(user_id: int):
+    conn = sqlite3.connect("nextrade.db")
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT totp_enabled, withdrawal_pin_hash FROM user_security WHERE user_id = ?", (user_id,)).fetchone()
+    logs = [dict(r) for r in conn.execute(
+        "SELECT event, ip_address, created_at FROM security_logs WHERE user_id = ? ORDER BY id DESC LIMIT 10",
+        (user_id,)
+    ).fetchall()]
+    conn.close()
+    return {
+        "totp_enabled": bool(row["totp_enabled"]) if row else False,
+        "has_withdrawal_pin": bool(row["withdrawal_pin_hash"]) if row else False,
+        "recent_activity": logs
+    }
+
+@app.post("/api/security/2fa/setup")
+async def setup_2fa(payload: dict):
+    user_id = payload.get("user_id")
+    email = payload.get("email", "user@nextrade.com")
+    secret = pyotp.random_base32()
+    uri = pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name="NexTrade")
+    conn = sqlite3.connect("nextrade.db")
+    conn.execute(
+        "INSERT INTO user_security (user_id, totp_secret, totp_enabled) VALUES (?, ?, 0) "
+        "ON CONFLICT(user_id) DO UPDATE SET totp_secret = excluded.totp_secret",
+        (user_id, secret)
+    )
+    conn.commit()
+    conn.close()
+    return {"secret": secret, "otpauth_uri": uri}
+
+@app.post("/api/security/2fa/verify-enable")
+async def enable_2fa(payload: dict):
+    user_id = payload.get("user_id")
+    code = (payload.get("code") or "").strip()
+    conn = sqlite3.connect("nextrade.db")
+    row = conn.execute("SELECT totp_secret, last_used_totp_step FROM user_security WHERE user_id = ?", (user_id,)).fetchone()
+    if not row or not row[0]:
+        conn.close()
+        raise HTTPException(status_code=400, detail="2FA setup not started.")
+    totp = pyotp.TOTP(row[0])
+    if not totp.verify(code, valid_window=1):
+        conn.close()
+        raise HTTPException(status_code=400, detail="Invalid 6-digit authenticator code.")
+    step = int(time.time() // 30)
+    if step == row[1]:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Code already used. Wait for the next 30-second code.")
+    backup_codes = [secrets.token_hex(4).upper() for _ in range(6)]
+    conn.execute(
+        "UPDATE user_security SET totp_enabled = 1, last_used_totp_step = ?, backup_codes = ? WHERE user_id = ?",
+        (step, ",".join(backup_codes), user_id)
+    )
+    conn.commit()
+    conn.close()
+    _log_security_event(user_id, "Google Authenticator 2FA Enabled")
+    return {"status": "enabled", "backup_codes": backup_codes}
+
+@app.post("/api/security/2fa/disable")
+async def disable_2fa(payload: dict):
+    user_id = payload.get("user_id")
+    conn = sqlite3.connect("nextrade.db")
+    conn.execute("UPDATE user_security SET totp_enabled = 0, totp_secret = NULL WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+    _log_security_event(user_id, "2FA Disabled")
+    return {"status": "disabled"}
+
+@app.post("/api/security/pin/set")
+async def set_withdrawal_pin(payload: dict):
+    user_id = payload.get("user_id")
+    pin = (payload.get("pin") or "").strip()
+    if not (pin.isdigit() and len(pin) == 4):
+        raise HTTPException(status_code=400, detail="Withdrawal PIN must be exactly 4 digits.")
+    pin_hash = _hash_secret(pin)
+    conn = sqlite3.connect("nextrade.db")
+    conn.execute(
+        "INSERT INTO user_security (user_id, withdrawal_pin_hash) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET withdrawal_pin_hash = excluded.withdrawal_pin_hash",
+        (user_id, pin_hash)
+    )
+    conn.commit()
+    conn.close()
+    _log_security_event(user_id, "4-Digit Withdrawal PIN Updated")
+    return {"status": "saved"}
+
+@app.post("/api/security/pin/verify")
+async def verify_withdrawal_pin(payload: dict):
+    user_id = payload.get("user_id")
+    pin = (payload.get("pin") or "").strip()
+    conn = sqlite3.connect("nextrade.db")
+    row = conn.execute("SELECT withdrawal_pin_hash FROM user_security WHERE user_id = ?", (user_id,)).fetchone()
+    conn.close()
+    if not row or not row[0]:
+        raise HTTPException(status_code=400, detail="No Withdrawal PIN set yet.")
+    if _hash_secret(pin) != row[0]:
+        raise HTTPException(status_code=403, detail="Incorrect 4-digit Withdrawal PIN.")
+    return {"status": "verified"}

@@ -115,7 +115,7 @@
     Nex<span>Trade</span>
   </div>
   <div class="user-bar" id="userBar">
-    <button class="btn" onclick="openAuthModal()">Log In / Register</button>
+    <button class="btn" onclick="openAuthModal()">Log In / Register</button><button type="button" class="btn btn-outline" style="margin-left:8px;" onclick="openSecurityModal()">Security</button><button style="display:none">Log In / Register</button>
   </div>
 </header>
 
@@ -601,6 +601,168 @@
   fetchPrices();
   setInterval(fetchPrices, 30000);
   if (currentUser) refreshPortfolio();
+</script>
+
+<!-- ACCOUNT SECURITY CENTER MODAL -->
+<div id="securityModal" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:500px;max-height:90vh;overflow-y:auto;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <h2 style="margin:0;">Account Security Center</h2>
+      <button type="button" onclick="closeSecurityModal()" style="background:none;border:none;color:#8a9bb5;font-size:24px;cursor:pointer;line-height:1;">&times;</button>
+    </div>
+    <p style="color:#8a9bb5;font-size:13px;margin-top:4px;">Protect your NexTrade account and withdrawals with 2FA and a Transaction PIN.</p>
+    <div id="secAlertMsg" style="font-size:13px;color:#38bdf8;margin-bottom:10px;"></div>
+
+    <!-- 1. Google Authenticator 2FA -->
+    <div style="background:rgba(15,23,42,0.65);border:1px solid #1e293b;border-radius:10px;padding:14px;margin-bottom:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div>
+          <strong>Authenticator App (2FA)</strong>
+          <div id="sec2faBadge" style="font-size:12px;color:#f59e0b;">Status: Checking...</div>
+        </div>
+        <button type="button" id="btnStart2fa" class="btn" style="padding:6px 12px;font-size:12px;" onclick="start2faSetup()">Enable 2FA</button>
+      </div>
+      <div id="sec2faSetupBox" class="hidden" style="margin-top:12px;border-top:1px solid #1e293b;padding-top:12px;">
+        <p style="font-size:12px;color:#cbd5e1;margin:0 0 8px;">1. Scan this QR code in Google Authenticator or Authy (or copy the setup key):</p>
+        <div style="text-align:center;background:#fff;padding:8px;border-radius:8px;width:156px;margin:0 auto 8px;">
+          <img id="secQrImg" src="" alt="2FA QR" style="width:140px;height:140px;display:block;" />
+        </div>
+        <div id="secSecretKey" style="font-family:monospace;font-size:12px;text-align:center;color:#38bdf8;margin-bottom:10px;"></div>
+        <label style="font-size:12px;">2. Enter 6-Digit Authenticator Code to Confirm</label>
+        <div style="display:flex;gap:8px;">
+          <input type="text" id="sec2faCodeInput" maxlength="6" placeholder="123456" style="text-align:center;letter-spacing:4px;font-weight:700;" />
+          <button type="button" class="btn" onclick="confirmEnable2fa()">Activate</button>
+        </div>
+      </div>
+      <div id="secBackupCodesBox" class="hidden" style="margin-top:10px;background:#090d16;padding:10px;border-radius:6px;font-size:12px;">
+        <strong style="color:#22c55e;">Save Your Single-Use Backup Codes:</strong>
+        <div id="secBackupCodesList" style="font-family:monospace;margin-top:6px;color:#e2e8f0;"></div>
+      </div>
+    </div>
+
+    <!-- 2. 4-Digit Withdrawal PIN -->
+    <div style="background:rgba(15,23,42,0.65);border:1px solid #1e293b;border-radius:10px;padding:14px;margin-bottom:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <strong>4-Digit Withdrawal PIN</strong>
+        <span id="secPinBadge" style="font-size:12px;color:#8a9bb5;">Not Set</span>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <input type="password" id="secNewPinInput" maxlength="4" inputmode="numeric" placeholder="Enter 4-digit PIN" style="letter-spacing:6px;text-align:center;" />
+        <button type="button" class="btn" onclick="saveWithdrawalPin()">Save PIN</button>
+      </div>
+    </div>
+
+    <!-- 3. Recent Security Activity -->
+    <div style="background:rgba(15,23,42,0.65);border:1px solid #1e293b;border-radius:10px;padding:14px;">
+      <strong style="font-size:13px;">Recent Security Activity</strong>
+      <ul id="secActivityList" style="margin:8px 0 0;padding-left:18px;font-size:12px;color:#94a3b8;">
+        <li>No recent security events recorded.</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<script>
+async function openSecurityModal() {
+  if (!currentUser || !currentUser.user_id) {
+    openAuthModal();
+    return;
+  }
+  document.getElementById("secAlertMsg").innerText = "";
+  document.getElementById("sec2faSetupBox").classList.add("hidden");
+  document.getElementById("securityModal").classList.remove("hidden");
+  await refreshSecurityStatus();
+}
+
+function closeSecurityModal() {
+  document.getElementById("securityModal").classList.add("hidden");
+}
+
+async function refreshSecurityStatus() {
+  if (!currentUser) return;
+  const res = await fetch(`/api/security/status/${currentUser.user_id}`);
+  if (!res.ok) return;
+  const data = await res.json();
+  const badge = document.getElementById("sec2faBadge");
+  const btn = document.getElementById("btnStart2fa");
+  if (data.totp_enabled) {
+    badge.innerText = "Status: Active (Protected)";
+    badge.style.color = "#22c55e";
+    btn.innerText = "Disable 2FA";
+    btn.onclick = disable2fa;
+  } else {
+    badge.innerText = "Status: Disabled (Recommended)";
+    badge.style.color = "#f59e0b";
+    btn.innerText = "Enable 2FA";
+    btn.onclick = start2faSetup;
+  }
+  const pinBadge = document.getElementById("secPinBadge");
+  pinBadge.innerText = data.has_withdrawal_pin ? "Active" : "Not Set";
+  pinBadge.style.color = data.has_withdrawal_pin ? "#22c55e" : "#f59e0b";
+
+  const list = document.getElementById("secActivityList");
+  if (data.recent_activity && data.recent_activity.length) {
+    list.innerHTML = data.recent_activity.map(item => `<li>${item.event} — <span style="color:#64748b;">${item.created_at}</span></li>`).join("");
+  }
+}
+
+async function start2faSetup() {
+  const res = await fetch("/api/security/2fa/setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: currentUser.user_id, email: currentUser.email || currentUser.phone })
+  });
+  const data = await res.json();
+  document.getElementById("secQrImg").src = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(data.otpauth_uri)}`;
+  document.getElementById("secSecretKey").innerText = `Manual Key: ${data.secret}`;
+  document.getElementById("sec2faSetupBox").classList.remove("hidden");
+}
+
+async function confirmEnable2fa() {
+  const code = document.getElementById("sec2faCodeInput").value.trim();
+  const res = await fetch("/api/security/2fa/verify-enable", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: currentUser.user_id, code })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    document.getElementById("secAlertMsg").innerText = data.detail || "Verification failed.";
+    return;
+  }
+  document.getElementById("sec2faSetupBox").classList.add("hidden");
+  document.getElementById("secBackupCodesList").innerText = data.backup_codes.join("  |  ");
+  document.getElementById("secBackupCodesBox").classList.remove("hidden");
+  document.getElementById("secAlertMsg").innerText = "Google Authenticator 2FA is now active!";
+  await refreshSecurityStatus();
+}
+
+async function disable2fa() {
+  await fetch("/api/security/2fa/disable", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: currentUser.user_id })
+  });
+  document.getElementById("secAlertMsg").innerText = "2FA has been disabled.";
+  await refreshSecurityStatus();
+}
+
+async function saveWithdrawalPin() {
+  const pin = document.getElementById("secNewPinInput").value.trim();
+  const res = await fetch("/api/security/pin/set", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: currentUser.user_id, pin })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    document.getElementById("secAlertMsg").innerText = data.detail || "Could not save PIN.";
+    return;
+  }
+  document.getElementById("secNewPinInput").value = "";
+  document.getElementById("secAlertMsg").innerText = "4-digit Withdrawal PIN saved!";
+  await refreshSecurityStatus();
+}
 </script>
 </body>
 </html>

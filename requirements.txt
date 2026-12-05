@@ -3,3 +3,4 @@ uvicorn
 httpx
 pydantic
 python-multipart
+pyotp>=2.9.0
