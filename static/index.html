@@ -1155,6 +1155,34 @@ async function submitClaimReferral() {
   await loadReferralDashboard();
 }
 </script>
+
+<script>
+// Global fetch interceptor: automatically attaches signed Bearer auth_token & captures it on login/register
+(function installAuthInterceptor() {
+  const origFetch = window.fetch;
+  window.fetch = async function(input, init = {}) {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    const token = localStorage.getItem("nextrade_auth_token") || (window.currentUser && window.currentUser.auth_token);
+    if (url.startsWith("/api/") && token) {
+      init.headers = Object.assign({}, init.headers || {}, {
+        "Authorization": "Bearer " + token
+      });
+    }
+    const resp = await origFetch(input, init);
+    if (url.includes("/login") || url.includes("/register")) {
+      try {
+        const clone = resp.clone();
+        const data = await clone.json();
+        if (data && data.auth_token) {
+          localStorage.setItem("nextrade_auth_token", data.auth_token);
+          if (window.currentUser) window.currentUser.auth_token = data.auth_token;
+        }
+      } catch (e) {}
+    }
+    return resp;
+  };
+})();
+</script>
 </body>
 </html>
 ="margin-bottom: 8px;">Recent Orders</h3>

@@ -1313,3 +1313,103 @@ async def claim_referral_code(payload: dict):
     conn.commit()
     conn.close()
     return {"status": "credited", "message": f"Code {code} applied! Both you and {inviter['full_name']} earned {bonus_kes:.0f} KES."}
+
+
+# --- CRITICAL SECURITY HARDENING: SIGNED TOKENS, IDOR LOCKDOWN & LEGACY PURGE ---
+import hmac, hashlib, base64
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+_AUTH_SECRET = os.getenv("JWT_SECRET", os.getenv("ADMIN_KEY", "Admin@2026-NexTrade-Secret")).encode("utf-8")
+
+def create_session_token(user_id: int, email: str = "") -> str:
+    exp = int(time.time()) + 86400 * 7
+    payload = f"{user_id}:{email}:{exp}".encode("utf-8")
+    b64 = base64.urlsafe_b64encode(payload).decode("utf-8")
+    sig = hmac.new(_AUTH_SECRET, b64.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+def verify_session_token(token: str):
+    if not token or "." not in token:
+        return None
+    try:
+        b64, sig = token.rsplit(".", 1)
+        expected = hmac.new(_AUTH_SECRET, b64.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        raw = base64.urlsafe_b64decode(b64.encode("utf-8")).decode("utf-8")
+        uid_str, email, exp_str = raw.split(":", 2)
+        if int(time.time()) > int(exp_str):
+            return None
+        return {"user_id": int(uid_str), "email": email}
+    except Exception:
+        return None
+
+@app.get("/health")
+async def health_check():
+    return {"status": "ok", "service": "nextrade", "ts": int(time.time())}
+
+@app.middleware("http")
+async def enforce_auth_and_block_legacy(request: Request, call_next):
+    path = request.url.path
+
+    # 1. Block any legacy simulated deposit / instant fake-KYC routes
+    blocked_legacy = ("/api/deposit", "/api/demo", "/api/faucet", "/api/kyc/verify-instant", "/api/wallet/credit")
+    if any(path.startswith(b) for b in blocked_legacy):
+        return JSONResponse(status_code=410, content={"detail": "Legacy demo endpoint permanently disabled for security."})
+
+    # 2. Protect user-scoped mutating & sensitive endpoints against IDOR
+    protected_prefixes = (
+        "/api/security/",
+        "/api/kyc/submit",
+        "/api/trade/execute",
+        "/api/payments/mpesa/stkpush",
+        "/api/payments/withdraw",
+        "/api/referrals/claim",
+        "/api/wallet/",
+        "/api/ledger/"
+    )
+    if any(path.startswith(p) for p in protected_prefixes):
+        auth_hdr = request.headers.get("Authorization", "")
+        token = auth_hdr.replace("Bearer ", "").strip() if auth_hdr.startswith("Bearer ") else ""
+        claims = verify_session_token(token)
+        if not claims:
+            return JSONResponse(status_code=401, content={"detail": "Authentication required. Please log in again."})
+
+        # Check path user_id (e.g. /api/wallet/1)
+        parts = [p for p in path.split("/") if p]
+        if parts[-1].isdigit() and int(parts[-1]) != claims["user_id"]:
+            return JSONResponse(status_code=403, content={"detail": "Forbidden: user ID mismatch."})
+
+        # Check JSON body user_id if POST/PUT
+        if request.method in ("POST", "PUT", "PATCH"):
+            body_bytes = await request.body()
+            if body_bytes:
+                try:
+                    data = json.loads(body_bytes.decode("utf-8"))
+                    if isinstance(data, dict) and "user_id" in data and int(data["user_id"]) != claims["user_id"]:
+                        return JSONResponse(status_code=403, content={"detail": "Forbidden: cannot act on behalf of another user."})
+                except Exception:
+                    pass
+
+    response = await call_next(request)
+
+    # 3. Automatically attach a signed auth_token whenever /api/login or /api/register succeeds
+    if path in ("/api/login", "/api/register", "/api/auth/login", "/api/auth/register") and response.status_code == 200:
+        resp_body = b""
+        async for chunk in response.body_iterator:
+            resp_body += chunk
+        try:
+            payload = json.loads(resp_body.decode("utf-8"))
+            uid = payload.get("user_id") or payload.get("id")
+            if uid:
+                payload["auth_token"] = create_session_token(int(uid), payload.get("email", ""))
+                new_bytes = json.dumps(payload).encode("utf-8")
+                headers = dict(response.headers)
+                headers["content-length"] = str(len(new_bytes))
+                return JSONResponse(status_code=200, content=payload)
+        except Exception:
+            pass
+        return JSONResponse(status_code=response.status_code, content=json.loads(resp_body.decode("utf-8")))
+
+    return response
