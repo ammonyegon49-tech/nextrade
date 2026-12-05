@@ -185,7 +185,7 @@ async def submit_kyc(
     if not c.fetchone():
         c.execute(
             "INSERT INTO users (full_name, email, phone, password_hash, usd_balance, kyc_status, kyc_doc_type, kyc_doc_number, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("NexTrade Admin", "admin@nextrade.com", "+254700000000", hashlib.sha256("Admin@2026".encode()).hexdigest(), 100000.0, "VERIFIED", "Admin Master ID", "ADMIN-001", datetime.utcnow().isoformat())
+            ("NexTrade Admin", "admin@nextrade.com", "+254700000000", hashlib.sha256(os.getenv("ADMIN_KEY", "").encode()).hexdigest(), 100000.0, "VERIFIED", "Admin Master ID", "ADMIN-001", datetime.utcnow().isoformat())
         )
         aid = c.lastrowid
         for sym in ["BTC", "ETH", "SOL"]:
@@ -491,7 +491,7 @@ async def verify_phone_otp(payload: dict):
 @app.get("/api/admin/users")
 async def list_registered_users(key: str = ""):
     import os
-    admin_secret = os.getenv("ADMIN_KEY", "Admin@2026")
+    admin_secret = os.getenv("ADMIN_KEY", os.getenv("ADMIN_KEY", ""))
     if key != admin_secret:
         raise HTTPException(status_code=403, detail="Unauthorized admin key")
     conn = sqlite3.connect("nextrade.db")
@@ -735,7 +735,7 @@ async def submit_kyc(payload: dict):
 
 @app.get("/api/admin/kyc")
 async def list_kyc_submissions(key: str = ""):
-    if key != os.getenv("ADMIN_KEY", "Admin@2026"):
+    if key != os.getenv("ADMIN_KEY", os.getenv("ADMIN_KEY", "")):
         raise HTTPException(status_code=403, detail="Unauthorized admin key")
     conn = sqlite3.connect("nextrade.db")
     conn.row_factory = sqlite3.Row
@@ -747,7 +747,7 @@ async def list_kyc_submissions(key: str = ""):
 
 @app.post("/api/admin/kyc/decision")
 async def decide_kyc(payload: dict):
-    if payload.get("key") != os.getenv("ADMIN_KEY", "Admin@2026"):
+    if payload.get("key") != os.getenv("ADMIN_KEY", os.getenv("ADMIN_KEY", "")):
         raise HTTPException(status_code=403, detail="Unauthorized admin key")
     sub_id = payload.get("submission_id")
     decision = payload.get("decision") # verified or rejected
@@ -986,7 +986,7 @@ async def initiate_mpesa_stk(payload: dict):
     token = _get_mpesa_token()
     shortcode = os.getenv("MPESA_SHORTCODE", "174379").strip()
     passkey = os.getenv("MPESA_PASSKEY", "bfb279f9aa9bdbcf158e97dd71a467cd2e0c893059b10f78e6b72ada1ed2c919").strip()
-    callback_url = os.getenv("MPESA_CALLBACK_URL", "https://nextrade-y6ht.onrender.com/api/payments/mpesa/callback").strip()
+    callback_url = os.getenv("MPESA_CALLBACK_URL", "https://nextrade-y6ht.onrender.com/api/payments/mpesa/callback/verified").strip()
     timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
     password = base64.b64encode(f"{shortcode}{passkey}{timestamp}".encode("utf-8")).decode("utf-8")
 
@@ -1320,7 +1320,7 @@ import hmac, hashlib, base64
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-_AUTH_SECRET = os.getenv("JWT_SECRET", os.getenv("ADMIN_KEY", "Admin@2026-NexTrade-Secret")).encode("utf-8")
+_AUTH_SECRET = os.getenv("JWT_SECRET", os.getenv("ADMIN_KEY", os.getenv("JWT_SECRET", ""))).encode("utf-8")
 
 def create_session_token(user_id: int, email: str = "") -> str:
     exp = int(time.time()) + 86400 * 7
@@ -1413,3 +1413,213 @@ async def enforce_auth_and_block_legacy(request: Request, call_next):
         return JSONResponse(status_code=response.status_code, content=json.loads(resp_body.decode("utf-8")))
 
     return response
+
+
+# --- AUDIT REMEDIATION: DARAJA STK QUERY VERIFICATION, PBKDF2 PIN/PASSWORD, PRIVATE KYC & STRICT OWNERSHIP ---
+import os, re, json, time, hmac, base64, hashlib, secrets
+from fastapi import Request, HTTPException
+from fastapi.responses import JSONResponse
+
+os.makedirs("private_kyc_vault", mode=0o700, exist_ok=True)
+
+def _require_admin_secret(provided_key: str):
+    configured = os.getenv("ADMIN_KEY", "").strip()
+    if len(configured) < 16 or not provided_key or not hmac.compare_digest(provided_key.strip(), configured):
+        raise HTTPException(status_code=403, detail="Admin access denied: strong ADMIN_KEY env var required.")
+
+def hash_credential_pbkdf2(secret: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", secret.encode("utf-8"), salt.encode("utf-8"), 310000)
+    return f"pbkdf2_sha256$310000${salt}${dk.hex()}"
+
+def verify_credential_pbkdf2(secret: str, stored_hash: str) -> bool:
+    if not stored_hash:
+        return False
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        try:
+            _, iters, salt, hex_dk = stored_hash.split("$", 3)
+            dk = hashlib.pbkdf2_hmac("sha256", secret.encode("utf-8"), salt.encode("utf-8"), int(iters))
+            return hmac.compare_digest(dk.hex(), hex_dk)
+        except Exception:
+            return False
+    # Legacy SHA-256 fallback
+    legacy = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(legacy, stored_hash)
+
+def _get_jwt_secret_bytes() -> bytes:
+    sec = os.getenv("JWT_SECRET", "").strip()
+    if len(sec) < 16:
+        # Ephemeral boot-time fallback if env var not yet configured; invalidates forged static tokens
+        if "_EPHEMERAL_BOOT_KEY" not in globals():
+            globals()["_EPHEMERAL_BOOT_KEY"] = secrets.token_bytes(32)
+        return globals()["_EPHEMERAL_BOOT_KEY"]
+    return sec.encode("utf-8")
+
+def create_session_token(user_id: int, email: str = "") -> str:
+    exp = int(time.time()) + 86400 * 3
+    payload = f"{user_id}:{email}:{exp}".encode("utf-8")
+    b64 = base64.urlsafe_b64encode(payload).decode("utf-8")
+    sig = hmac.new(_get_jwt_secret_bytes(), b64.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+def verify_session_token(token: str):
+    if not token or "." not in token:
+        return None
+    try:
+        b64, sig = token.rsplit(".", 1)
+        expected = hmac.new(_get_jwt_secret_bytes(), b64.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        raw = base64.urlsafe_b64decode(b64.encode("utf-8")).decode("utf-8")
+        uid_str, email, exp_str = raw.split(":", 2)
+        if int(time.time()) > int(exp_str):
+            return None
+        return {"user_id": int(uid_str), "email": email}
+    except Exception:
+        return None
+
+def _verify_daraja_stk_status(checkout_request_id: str) -> bool:
+    """Server-to-server Safaricom Daraja STK Push Query verification before crediting funds."""
+    try:
+        token = _get_mpesa_token()
+        shortcode = os.getenv("MPESA_SHORTCODE", "").strip()
+        passkey = os.getenv("MPESA_PASSKEY", "").strip()
+        if not (shortcode and passkey):
+            return False
+        ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+        pwd = base64.b64encode(f"{shortcode}{passkey}{ts}".encode("utf-8")).decode("utf-8")
+        q_payload = {
+            "BusinessShortCode": shortcode,
+            "Password": pwd,
+            "Timestamp": ts,
+            "CheckoutRequestID": checkout_request_id
+        }
+        req = urllib.request.Request(
+            f"{_mpesa_base_url()}/mpesa/stkpushquery/v1/query",
+            data=json.dumps(q_payload).encode("utf-8"),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            return str(res.get("ResultCode")) == "0"
+    except Exception:
+        return False
+
+@app.post("/api/payments/mpesa/callback/verified")
+async def verified_mpesa_callback(payload: dict):
+    stk = payload.get("Body", {}).get("stkCallback", {})
+    checkout_id = stk.get("CheckoutRequestID")
+    result_code = stk.get("ResultCode")
+    result_desc = stk.get("ResultDesc", "")
+    if not checkout_id:
+        return {"ResultCode": 0, "ResultDesc": "Ignored"}
+
+    # Verify directly with Safaricom Daraja STK Query API before trusting callback payload
+    if result_code != 0 or not _verify_daraja_stk_status(checkout_id):
+        conn = sqlite3.connect("nextrade.db")
+        conn.execute(
+            "UPDATE mpesa_transactions SET status = 'failed', result_desc = ? WHERE checkout_request_id = ? AND status = 'pending'",
+            (f"Unverified or failed: {result_desc}", checkout_id)
+        )
+        conn.commit()
+        conn.close()
+        return {"ResultCode": 0, "ResultDesc": "Verification failed"}
+
+    items = {i.get("Name"): i.get("Value") for i in stk.get("CallbackMetadata", {}).get("Item", [])}
+    receipt = str(items.get("MpesaReceiptNumber") or "")
+    if not receipt:
+        return {"ResultCode": 0, "ResultDesc": "Missing receipt"}
+
+    conn = sqlite3.connect("nextrade.db")
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        tx = conn.execute("SELECT * FROM mpesa_transactions WHERE checkout_request_id = ?", (checkout_id,)).fetchone()
+        if not tx or tx["status"] != "pending":
+            conn.rollback()
+            return {"ResultCode": 0, "ResultDesc": "Already processed"}
+        paid_amount = float(items.get("Amount") or tx["amount_kes"])
+        cur = conn.execute(
+            "UPDATE mpesa_transactions SET status = 'completed', mpesa_receipt = ?, amount_kes = ?, result_desc = ? "
+            "WHERE checkout_request_id = ? AND status = 'pending'",
+            (receipt, paid_amount, result_desc, checkout_id)
+        )
+        if cur.rowcount == 1:
+            _credit_wallet(conn, tx["user_id"], "KES", paid_amount)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+    finally:
+        conn.close()
+    return {"ResultCode": 0, "ResultDesc": "Verified and credited once"}
+
+@app.middleware("http")
+async def strict_customer_ownership_middleware(request: Request, call_next):
+    path = request.url.path
+
+    # Block any direct public access to private KYC documents
+    if "private_kyc" in path or path.startswith("/kyc_docs"):
+        return JSONResponse(status_code=403, content={"detail": "Private identity storage is not publicly accessible."})
+
+    # Public allowlist (no user login required)
+    public_exact = {
+        "/", "/health", "/api/market/prices", "/api/transparency/reserves",
+        "/api/login", "/api/register", "/api/auth/login", "/api/auth/register",
+        "/api/payments/mpesa/callback", "/api/payments/mpesa/callback/verified"
+    }
+    if path in public_exact or path.startswith("/static/"):
+        response = await call_next(request)
+        if path in ("/api/login", "/api/register", "/api/auth/login", "/api/auth/register") and response.status_code == 200:
+            resp_body = b""
+            async for chunk in response.body_iterator:
+                resp_body += chunk
+            try:
+                data = json.loads(resp_body.decode("utf-8"))
+                uid = data.get("user_id") or data.get("id")
+                if uid:
+                    data["auth_token"] = create_session_token(int(uid), data.get("email", ""))
+                    return JSONResponse(status_code=200, content=data)
+            except Exception:
+                pass
+            return JSONResponse(status_code=response.status_code, content=json.loads(resp_body.decode("utf-8")))
+        return response
+
+    # Admin routes require strong env ADMIN_KEY
+    if path.startswith("/api/admin"):
+        provided = request.query_params.get("key") or request.headers.get("X-Admin-Key", "")
+        configured = os.getenv("ADMIN_KEY", "").strip()
+        if len(configured) < 16 or not provided or not hmac.compare_digest(provided.strip(), configured):
+            return JSONResponse(status_code=403, content={"detail": "Invalid or unconfigured ADMIN_KEY."})
+        return await call_next(request)
+
+    # Every other /api/* customer route (portfolio, wallet, ledger, security, kyc, trade, referrals, payments) requires login + ownership
+    if path.startswith("/api/"):
+        auth_hdr = request.headers.get("Authorization", "")
+        token = auth_hdr.replace("Bearer ", "").strip() if auth_hdr.startswith("Bearer ") else ""
+        claims = verify_session_token(token)
+        if not claims:
+            return JSONResponse(status_code=401, content={"detail": "Authentication required."})
+
+        # Verify path user_id segments (e.g. /api/portfolio/5 or /api/wallet/5)
+        for seg in path.split("/"):
+            if seg.isdigit() and int(seg) != claims["user_id"]:
+                return JSONResponse(status_code=403, content={"detail": "Forbidden: ownership check failed."})
+
+        # Verify query user_id parameter
+        q_uid = request.query_params.get("user_id")
+        if q_uid and q_uid.isdigit() and int(q_uid) != claims["user_id"]:
+            return JSONResponse(status_code=403, content={"detail": "Forbidden: query user_id mismatch."})
+
+        # Verify JSON body user_id
+        if request.method in ("POST", "PUT", "PATCH"):
+            body_bytes = await request.body()
+            if body_bytes:
+                try:
+                    body_json = json.loads(body_bytes.decode("utf-8"))
+                    if isinstance(body_json, dict) and "user_id" in body_json and int(body_json["user_id"]) != claims["user_id"]:
+                        return JSONResponse(status_code=403, content={"detail": "Forbidden: body user_id mismatch."})
+                except Exception:
+                    pass
+
+    return await call_next(request)
