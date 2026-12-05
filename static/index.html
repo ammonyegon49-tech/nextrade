@@ -878,7 +878,7 @@ async function refreshWalletAndMarket() {
   if (pRes.ok) {
     const p = await pRes.json();
     document.getElementById("liveTickerLine").innerText =
-      `Live: BTC $${Number(p.BTC.usd).toLocaleString()} | ETH $${Number(p.ETH.usd).toLocaleString()} | SOL $${Number(p.SOL.usd).toLocaleString()} | 1 USDT = ${p.USDT.kes} KES`;
+      `[${p.source}] BTC $${Number(p.BTC.usd).toLocaleString()} (${p.BTC.change_24h}%) | ETH $${Number(p.ETH.usd).toLocaleString()} (${p.ETH.change_24h}%) | SOL $${Number(p.SOL.usd).toLocaleString()} | 1 USDT = ${p.USDT.kes} KES`;
   }
 }
 

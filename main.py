@@ -1,3 +1,4 @@
+import urllib.parse
 import os
 import sqlite3
 import hashlib
@@ -804,37 +805,120 @@ def _init_finance_tables():
 
 _init_finance_tables()
 
+# --- MULTI-SOURCE RELIABLE PRICE ENGINE (EXCHANGE + AGGREGATOR FAILOVER) ---
 _PRICE_CACHE = {"ts": 0, "data": None}
 
-def _get_live_prices():
-    now = time.time()
-    if _PRICE_CACHE["data"] and (now - _PRICE_CACHE["ts"]) < 15:
-        return _PRICE_CACHE["data"]
-    usd_kes = float(os.getenv("USD_KES_RATE", "129.50"))
-    fallback = {
-        "USD_KES": usd_kes,
-        "BTC": {"usd": 96500.0, "kes": round(96500.0 * usd_kes, 2)},
-        "ETH": {"usd": 3450.0, "kes": round(3450.0 * usd_kes, 2)},
-        "SOL": {"usd": 215.0, "kes": round(215.0 * usd_kes, 2)},
-        "USDT": {"usd": 1.0, "kes": round(1.0 * usd_kes, 2)}
-    }
+def _fetch_json(url: str, headers: dict = None, timeout: int = 5):
+    hdrs = {"User-Agent": "NexTrade/2.0"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def _get_live_usd_kes() -> float:
     try:
-        url = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,tether&vs_currencies=usd,kes"
-        req = urllib.request.Request(url, headers={"User-Agent": "NexTrade/1.0"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-            prices = {
-                "USD_KES": round(raw["tether"]["kes"], 2),
-                "BTC": {"usd": raw["bitcoin"]["usd"], "kes": raw["bitcoin"]["kes"]},
-                "ETH": {"usd": raw["ethereum"]["usd"], "kes": raw["ethereum"]["kes"]},
-                "SOL": {"usd": raw["solana"]["usd"], "kes": raw["solana"]["kes"]},
-                "USDT": {"usd": raw["tether"]["usd"], "kes": raw["tether"]["kes"]}
-            }
-            _PRICE_CACHE["ts"] = now
-            _PRICE_CACHE["data"] = prices
-            return prices
+        fx = _fetch_json("https://open.er-api.com/v6/latest/USD", timeout=4)
+        rate = float(fx["rates"]["KES"])
+        if 80.0 < rate < 250.0:
+            return round(rate, 2)
     except Exception:
-        return fallback
+        pass
+    return float(os.getenv("USD_KES_RATE", "129.50"))
+
+def _get_live_prices(require_fresh: bool = False):
+    now = time.time()
+    if _PRICE_CACHE["data"] and (now - _PRICE_CACHE["ts"]) < 10:
+        return _PRICE_CACHE["data"]
+
+    usd_kes = _get_live_usd_kes()
+
+    # 1. Primary: Binance Spot Public Ticker (fast, zero-key, sub-second accuracy)
+    try:
+        symbols = '["BTCUSDT","ETHUSDT","SOLUSDT"]'
+        url = f"https://api.binance.com/api/v3/ticker/24hr?symbols={urllib.parse.quote(symbols)}"
+        rows = _fetch_json(url, timeout=4)
+        by_sym = {r["symbol"]: r for r in rows}
+        btc_usd = float(by_sym["BTCUSDT"]["lastPrice"])
+        eth_usd = float(by_sym["ETHUSDT"]["lastPrice"])
+        sol_usd = float(by_sym["SOLUSDT"]["lastPrice"])
+        prices = {
+            "source": "Binance Spot Live",
+            "updated_at": int(now),
+            "stale": False,
+            "USD_KES": usd_kes,
+            "BTC": {"usd": round(btc_usd, 2), "kes": round(btc_usd * usd_kes, 2), "change_24h": round(float(by_sym["BTCUSDT"]["priceChangePercent"]), 2)},
+            "ETH": {"usd": round(eth_usd, 2), "kes": round(eth_usd * usd_kes, 2), "change_24h": round(float(by_sym["ETHUSDT"]["priceChangePercent"]), 2)},
+            "SOL": {"usd": round(sol_usd, 2), "kes": round(sol_usd * usd_kes, 2), "change_24h": round(float(by_sym["SOLUSDT"]["priceChangePercent"]), 2)},
+            "USDT": {"usd": 1.0, "kes": usd_kes, "change_24h": 0.0}
+        }
+        _PRICE_CACHE["ts"] = now
+        _PRICE_CACHE["data"] = prices
+        return prices
+    except Exception:
+        pass
+
+    # 2. Secondary Failover: CoinGecko Multi-Currency API
+    try:
+        cg = _fetch_json(
+            "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,tether&vs_currencies=usd,kes&include_24hr_change=true",
+            timeout=5
+        )
+        prices = {
+            "source": "CoinGecko Live",
+            "updated_at": int(now),
+            "stale": False,
+            "USD_KES": round(float(cg["tether"]["kes"]), 2),
+            "BTC": {"usd": cg["bitcoin"]["usd"], "kes": cg["bitcoin"]["kes"], "change_24h": round(cg["bitcoin"].get("usd_24h_change", 0), 2)},
+            "ETH": {"usd": cg["ethereum"]["usd"], "kes": cg["ethereum"]["kes"], "change_24h": round(cg["ethereum"].get("usd_24h_change", 0), 2)},
+            "SOL": {"usd": cg["solana"]["usd"], "kes": cg["solana"]["kes"], "change_24h": round(cg["solana"].get("usd_24h_change", 0), 2)},
+            "USDT": {"usd": cg["tether"]["usd"], "kes": cg["tether"]["kes"], "change_24h": 0.0}
+        }
+        _PRICE_CACHE["ts"] = now
+        _PRICE_CACHE["data"] = prices
+        return prices
+    except Exception:
+        pass
+
+    # 3. Tertiary Failover: Coinbase Public Spot Rates
+    try:
+        cb = _fetch_json("https://api.coinbase.com/v2/exchange-rates?currency=USD", timeout=4)["data"]["rates"]
+        btc_usd = round(1.0 / float(cb["BTC"]), 2)
+        eth_usd = round(1.0 / float(cb["ETH"]), 2)
+        sol_usd = round(1.0 / float(cb["SOL"]), 2)
+        prices = {
+            "source": "Coinbase Spot Live",
+            "updated_at": int(now),
+            "stale": False,
+            "USD_KES": usd_kes,
+            "BTC": {"usd": btc_usd, "kes": round(btc_usd * usd_kes, 2), "change_24h": 0.0},
+            "ETH": {"usd": eth_usd, "kes": round(eth_usd * usd_kes, 2), "change_24h": 0.0},
+            "SOL": {"usd": sol_usd, "kes": round(sol_usd * usd_kes, 2), "change_24h": 0.0},
+            "USDT": {"usd": 1.0, "kes": usd_kes, "change_24h": 0.0}
+        }
+        _PRICE_CACHE["ts"] = now
+        _PRICE_CACHE["data"] = prices
+        return prices
+    except Exception:
+        pass
+
+    # Return last cached quote if < 5 mins old, otherwise block unsafe execution
+    if _PRICE_CACHE["data"] and (now - _PRICE_CACHE["ts"]) < 300:
+        cached = dict(_PRICE_CACHE["data"])
+        cached["stale"] = True
+        return cached
+    if require_fresh:
+        raise HTTPException(status_code=503, detail="Live market feeds temporarily unavailable. Please retry in a few seconds.")
+    return {
+        "source": "Offline Fallback",
+        "updated_at": int(now),
+        "stale": True,
+        "USD_KES": usd_kes,
+        "BTC": {"usd": 0.0, "kes": 0.0, "change_24h": 0.0},
+        "ETH": {"usd": 0.0, "kes": 0.0, "change_24h": 0.0},
+        "SOL": {"usd": 0.0, "kes": 0.0, "change_24h": 0.0},
+        "USDT": {"usd": 1.0, "kes": usd_kes, "change_24h": 0.0}
+    }
 
 def _credit_wallet(conn, user_id: int, asset: str, delta: float):
     conn.execute(
@@ -992,7 +1076,7 @@ async def execute_spot_trade(payload: dict):
     if quote_amount <= 0:
         raise HTTPException(status_code=400, detail="Order amount must be greater than zero.")
 
-    prices = _get_live_prices()
+    prices = _get_live_prices(require_fresh=True)
     unit_price = prices[base_asset]["kes"] if quote_asset == "KES" else prices[base_asset]["usd"]
     base_qty = round(quote_amount / unit_price, 8)
 
