@@ -782,6 +782,178 @@ async function saveWithdrawalPin() {
   await refreshSecurityStatus();
 }
 </script>
+
+<!-- LIVE TRADING & M-PESA WALLET MODAL -->
+<div id="tradeWalletModal" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:560px;max-height:92vh;overflow-y:auto;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <h2 style="margin:0;">NexTrade Wallet & Live Market</h2>
+      <button type="button" onclick="closeTradeWalletModal()" style="background:none;border:none;color:#8a9bb5;font-size:24px;cursor:pointer;line-height:1;">&times;</button>
+    </div>
+    <div id="twStatusMsg" style="font-size:13px;color:#38bdf8;margin:6px 0;"></div>
+
+    <div id="twBalancesGrid" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px;"></div>
+
+    <div style="background:rgba(15,23,42,0.7);border:1px solid #1e293b;border-radius:10px;padding:12px;margin-bottom:12px;">
+      <strong style="color:#22c55e;">1. Instant M-Pesa STK Push Deposit (KES)</strong>
+      <div style="display:grid;grid-template-columns:1.3fr 1fr auto;gap:8px;margin-top:8px;">
+        <input type="text" id="mpesaPhoneInput" placeholder="2547XXXXXXXX" />
+        <input type="number" id="mpesaAmountInput" placeholder="Amount KES" min="10" />
+        <button type="button" class="btn" style="background:#16a34a;" onclick="triggerMpesaDeposit()">Deposit</button>
+      </div>
+    </div>
+
+    <div style="background:rgba(15,23,42,0.7);border:1px solid #1e293b;border-radius:10px;padding:12px;margin-bottom:12px;">
+      <strong>2. Live Spot Trade (Instant Execution)</strong>
+      <div id="liveTickerLine" style="font-size:12px;color:#38bdf8;margin:4px 0 8px;">Loading live market prices...</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+        <select id="tradeSideSelect">
+          <option value="BUY">BUY</option>
+          <option value="SELL">SELL</option>
+        </select>
+        <select id="tradeAssetSelect">
+          <option value="USDT">USDT</option>
+          <option value="BTC">BTC</option>
+          <option value="ETH">ETH</option>
+          <option value="SOL">SOL</option>
+        </select>
+        <select id="tradeQuoteSelect">
+          <option value="KES">with KES</option>
+          <option value="USDT">with USDT</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <input type="number" id="tradeQuoteAmount" placeholder="Enter amount (e.g. 1000 KES)" />
+        <button type="button" class="btn" onclick="submitSpotTrade()">Execute Order</button>
+      </div>
+    </div>
+
+    <div style="background:rgba(15,23,42,0.7);border:1px solid #1e293b;border-radius:10px;padding:12px;">
+      <strong>3. Withdraw Funds (Requires 4-Digit Security PIN)</strong>
+      <div style="display:grid;grid-template-columns:90px 1fr 1fr 90px;gap:8px;margin-top:8px;">
+        <select id="wdAssetSelect">
+          <option value="KES">KES</option>
+          <option value="USDT">USDT</option>
+          <option value="BTC">BTC</option>
+        </select>
+        <input type="number" id="wdAmountInput" placeholder="Amount" />
+        <input type="text" id="wdDestInput" placeholder="M-Pesa / Wallet Addr" />
+        <input type="password" id="wdPinInput" maxlength="4" placeholder="PIN" style="text-align:center;" />
+      </div>
+      <button type="button" class="btn btn-outline" style="width:100%;margin-top:8px;" onclick="submitWithdrawal()">Confirm Withdrawal</button>
+    </div>
+  </div>
+</div>
+
+<script>
+async function openTradeWalletModal() {
+  if (!currentUser || !currentUser.user_id) {
+    openAuthModal();
+    return;
+  }
+  document.getElementById("twStatusMsg").innerText = "";
+  if (currentUser.phone) document.getElementById("mpesaPhoneInput").value = currentUser.phone;
+  document.getElementById("tradeWalletModal").classList.remove("hidden");
+  await refreshWalletAndMarket();
+}
+
+function closeTradeWalletModal() {
+  document.getElementById("tradeWalletModal").classList.add("hidden");
+}
+
+async function refreshWalletAndMarket() {
+  const [wRes, pRes] = await Promise.all([
+    fetch(`/api/wallet/${currentUser.user_id}`),
+    fetch("/api/market/prices")
+  ]);
+  if (wRes.ok) {
+    const w = await wRes.json();
+    const b = w.balances;
+    document.getElementById("twBalancesGrid").innerHTML = `
+      <div style="background:#0f172a;padding:8px;border-radius:8px;border:1px solid #1e293b;"><div style="font-size:11px;color:#94a3b8;">KES</div><strong>${Number(b.KES).toLocaleString()}</strong></div>
+      <div style="background:#0f172a;padding:8px;border-radius:8px;border:1px solid #1e293b;"><div style="font-size:11px;color:#94a3b8;">USDT</div><strong>${Number(b.USDT).toFixed(2)}</strong></div>
+      <div style="background:#0f172a;padding:8px;border-radius:8px;border:1px solid #1e293b;"><div style="font-size:11px;color:#94a3b8;">BTC / ETH / SOL</div><strong>${Number(b.BTC).toFixed(4)} / ${Number(b.ETH).toFixed(3)} / ${Number(b.SOL).toFixed(2)}</strong></div>
+    `;
+  }
+  if (pRes.ok) {
+    const p = await pRes.json();
+    document.getElementById("liveTickerLine").innerText =
+      `Live: BTC $${Number(p.BTC.usd).toLocaleString()} | ETH $${Number(p.ETH.usd).toLocaleString()} | SOL $${Number(p.SOL.usd).toLocaleString()} | 1 USDT = ${p.USDT.kes} KES`;
+  }
+}
+
+async function triggerMpesaDeposit() {
+  const msg = document.getElementById("twStatusMsg");
+  msg.style.color = "#38bdf8";
+  msg.innerText = "Sending M-Pesa STK prompt to your phone...";
+  const res = await fetch("/api/payments/mpesa/stkpush", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      user_id: currentUser.user_id,
+      phone: document.getElementById("mpesaPhoneInput").value.trim(),
+      amount_kes: document.getElementById("mpesaAmountInput").value
+    })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    msg.style.color = "#ef4444";
+    msg.innerText = data.detail || "M-Pesa request failed.";
+    return;
+  }
+  msg.style.color = "#22c55e";
+  msg.innerText = data.message + " Enter your M-Pesa PIN, then click Deposit & Trade again to refresh balance.";
+}
+
+async function submitSpotTrade() {
+  const msg = document.getElementById("twStatusMsg");
+  const res = await fetch("/api/trade/execute", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      user_id: currentUser.user_id,
+      side: document.getElementById("tradeSideSelect").value,
+      base_asset: document.getElementById("tradeAssetSelect").value,
+      quote_asset: document.getElementById("tradeQuoteSelect").value,
+      amount_quote: document.getElementById("tradeQuoteAmount").value
+    })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    msg.style.color = "#ef4444";
+    msg.innerText = data.detail || "Trade failed.";
+    return;
+  }
+  msg.style.color = "#22c55e";
+  msg.innerText = `Order Filled: ${data.side} ${data.amount_base} ${data.base_asset} @ ${data.price_quote}`;
+  await refreshWalletAndMarket();
+}
+
+async function submitWithdrawal() {
+  const msg = document.getElementById("twStatusMsg");
+  const res = await fetch("/api/payments/withdraw", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      user_id: currentUser.user_id,
+      asset: document.getElementById("wdAssetSelect").value,
+      amount: document.getElementById("wdAmountInput").value,
+      destination: document.getElementById("wdDestInput").value.trim(),
+      pin: document.getElementById("wdPinInput").value.trim()
+    })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    msg.style.color = "#ef4444";
+    msg.innerText = data.detail || "Withdrawal failed.";
+    return;
+  }
+  msg.style.color = "#22c55e";
+  msg.innerText = data.message;
+  document.getElementById("wdPinInput").value = "";
+  await refreshWalletAndMarket();
+}
+</script>
 </body>
 </html>
 ="margin-bottom: 8px;">Recent Orders</h3>

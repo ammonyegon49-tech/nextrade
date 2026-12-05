@@ -762,3 +762,298 @@ async def decide_kyc(payload: dict):
     conn.commit()
     conn.close()
     return {"status": decision, "user_id": row[0]}
+
+
+# --- REAL PAYMENTS (M-PESA DARAJA STK PUSH) & LIVE SPOT TRADING ENGINE ---
+import base64, datetime
+
+def _init_finance_tables():
+    conn = sqlite3.connect("nextrade.db")
+    conn.execute("""CREATE TABLE IF NOT EXISTS wallets (
+        user_id INTEGER,
+        asset TEXT,
+        balance REAL DEFAULT 0.0,
+        PRIMARY KEY (user_id, asset)
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS mpesa_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        phone TEXT,
+        amount_kes REAL,
+        checkout_request_id TEXT UNIQUE,
+        merchant_request_id TEXT,
+        mpesa_receipt TEXT UNIQUE,
+        status TEXT DEFAULT '''pending''',
+        result_desc TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS trade_orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        side TEXT,
+        base_asset TEXT,
+        quote_asset TEXT,
+        amount_base REAL,
+        price_quote REAL,
+        total_quote REAL,
+        status TEXT DEFAULT '''filled''',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    conn.commit()
+    conn.close()
+
+_init_finance_tables()
+
+_PRICE_CACHE = {"ts": 0, "data": None}
+
+def _get_live_prices():
+    now = time.time()
+    if _PRICE_CACHE["data"] and (now - _PRICE_CACHE["ts"]) < 15:
+        return _PRICE_CACHE["data"]
+    usd_kes = float(os.getenv("USD_KES_RATE", "129.50"))
+    fallback = {
+        "USD_KES": usd_kes,
+        "BTC": {"usd": 96500.0, "kes": round(96500.0 * usd_kes, 2)},
+        "ETH": {"usd": 3450.0, "kes": round(3450.0 * usd_kes, 2)},
+        "SOL": {"usd": 215.0, "kes": round(215.0 * usd_kes, 2)},
+        "USDT": {"usd": 1.0, "kes": round(1.0 * usd_kes, 2)}
+    }
+    try:
+        url = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,tether&vs_currencies=usd,kes"
+        req = urllib.request.Request(url, headers={"User-Agent": "NexTrade/1.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+            prices = {
+                "USD_KES": round(raw["tether"]["kes"], 2),
+                "BTC": {"usd": raw["bitcoin"]["usd"], "kes": raw["bitcoin"]["kes"]},
+                "ETH": {"usd": raw["ethereum"]["usd"], "kes": raw["ethereum"]["kes"]},
+                "SOL": {"usd": raw["solana"]["usd"], "kes": raw["solana"]["kes"]},
+                "USDT": {"usd": raw["tether"]["usd"], "kes": raw["tether"]["kes"]}
+            }
+            _PRICE_CACHE["ts"] = now
+            _PRICE_CACHE["data"] = prices
+            return prices
+    except Exception:
+        return fallback
+
+def _credit_wallet(conn, user_id: int, asset: str, delta: float):
+    conn.execute(
+        "INSERT INTO wallets (user_id, asset, balance) VALUES (?, ?, ?) "
+        "ON CONFLICT(user_id, asset) DO UPDATE SET balance = ROUND(balance + excluded.balance, 8)",
+        (user_id, asset.upper(), delta)
+    )
+
+def _format_ke_phone(phone: str) -> str:
+    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
+    if digits.startswith("0") and len(digits) == 10:
+        return "254" + digits[1:]
+    if digits.startswith("7") or digits.startswith("1"):
+        return "254" + digits
+    return digits
+
+def _mpesa_base_url() -> str:
+    env = os.getenv("MPESA_ENV", "sandbox").lower()
+    return "https://api.safaricom.co.ke" if env == "production" else "https://sandbox.safaricom.co.ke"
+
+def _get_mpesa_token() -> str:
+    key = os.getenv("MPESA_CONSUMER_KEY", "").strip()
+    secret = os.getenv("MPESA_CONSUMER_SECRET", "").strip()
+    if not (key and secret):
+        raise HTTPException(status_code=503, detail="M-Pesa Daraja credentials not configured yet on server.")
+    auth = base64.b64encode(f"{key}:{secret}".encode("utf-8")).decode("utf-8")
+    req = urllib.request.Request(
+        f"{_mpesa_base_url()}/oauth/v1/generate?grant_type=client_credentials",
+        headers={"Authorization": f"Basic {auth}"}
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        return json.loads(resp.read().decode("utf-8"))["access_token"]
+
+@app.get("/api/market/prices")
+async def market_prices():
+    return _get_live_prices()
+
+@app.get("/api/wallet/{user_id}")
+async def get_user_wallet(user_id: int):
+    conn = sqlite3.connect("nextrade.db")
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT asset, balance FROM wallets WHERE user_id = ?", (user_id,)).fetchall()
+    balances = {"KES": 0.0, "USDT": 0.0, "BTC": 0.0, "ETH": 0.0, "SOL": 0.0}
+    for r in rows:
+        balances[r["asset"]] = r["balance"]
+    orders = [dict(r) for r in conn.execute(
+        "SELECT side, base_asset, quote_asset, amount_base, price_quote, total_quote, created_at FROM trade_orders WHERE user_id = ? ORDER BY id DESC LIMIT 10",
+        (user_id,)
+    ).fetchall()]
+    deposits = [dict(r) for r in conn.execute(
+        "SELECT phone, amount_kes, mpesa_receipt, status, created_at FROM mpesa_transactions WHERE user_id = ? ORDER BY id DESC LIMIT 10",
+        (user_id,)
+    ).fetchall()]
+    conn.close()
+    return {"balances": balances, "recent_orders": orders, "recent_deposits": deposits}
+
+@app.post("/api/payments/mpesa/stkpush")
+async def initiate_mpesa_stk(payload: dict):
+    user_id = payload.get("user_id")
+    amount = int(float(payload.get("amount_kes", 0)))
+    phone = _format_ke_phone(payload.get("phone", ""))
+    if not user_id or amount < 10 or len(phone) != 12:
+        raise HTTPException(status_code=400, detail="Enter a valid 2547XXXXXXXX phone number and amount >= 10 KES.")
+
+    token = _get_mpesa_token()
+    shortcode = os.getenv("MPESA_SHORTCODE", "174379").strip()
+    passkey = os.getenv("MPESA_PASSKEY", "bfb279f9aa9bdbcf158e97dd71a467cd2e0c893059b10f78e6b72ada1ed2c919").strip()
+    callback_url = os.getenv("MPESA_CALLBACK_URL", "https://nextrade-y6ht.onrender.com/api/payments/mpesa/callback").strip()
+    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+    password = base64.b64encode(f"{shortcode}{passkey}{timestamp}".encode("utf-8")).decode("utf-8")
+
+    stk_payload = {
+        "BusinessShortCode": shortcode,
+        "Password": password,
+        "Timestamp": timestamp,
+        "TransactionType": os.getenv("MPESA_TX_TYPE", "CustomerPayBillOnline"),
+        "Amount": amount,
+        "PartyA": phone,
+        "PartyB": shortcode,
+        "PhoneNumber": phone,
+        "CallBackURL": callback_url,
+        "AccountReference": f"NT-{user_id}",
+        "TransactionDesc": "NexTrade Wallet Deposit"
+    }
+    req = urllib.request.Request(
+        f"{_mpesa_base_url()}/mpesa/stkpush/v1/processrequest",
+        data=json.dumps(stk_payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res_data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Safaricom STK request failed: {e}")
+
+    checkout_id = res_data.get("CheckoutRequestID")
+    merchant_id = res_data.get("MerchantRequestID")
+    if res_data.get("ResponseCode") != "0" or not checkout_id:
+        raise HTTPException(status_code=400, detail=res_data.get("CustomerMessage") or "STK Push rejected.")
+
+    conn = sqlite3.connect("nextrade.db")
+    conn.execute(
+        "INSERT INTO mpesa_transactions (user_id, phone, amount_kes, checkout_request_id, merchant_request_id, status) VALUES (?, ?, ?, ?, ?, '''pending''')",
+        (user_id, phone, amount, checkout_id, merchant_id)
+    )
+    conn.commit()
+    conn.close()
+    return {"status": "pending", "checkout_request_id": checkout_id, "message": "M-Pesa PIN prompt sent to your phone!"}
+
+@app.post("/api/payments/mpesa/callback")
+async def mpesa_stk_callback(payload: dict):
+    stk = payload.get("Body", {}).get("stkCallback", {})
+    checkout_id = stk.get("CheckoutRequestID")
+    result_code = stk.get("ResultCode")
+    result_desc = stk.get("ResultDesc", "")
+    if not checkout_id:
+        return {"ResultCode": 0, "ResultDesc": "Accepted"}
+
+    conn = sqlite3.connect("nextrade.db")
+    conn.row_factory = sqlite3.Row
+    tx = conn.execute("SELECT * FROM mpesa_transactions WHERE checkout_request_id = ?", (checkout_id,)).fetchone()
+    if not tx or tx["status"] == "completed":
+        conn.close()
+        return {"ResultCode": 0, "ResultDesc": "Already processed"}
+
+    if result_code == 0:
+        items = {i.get("Name"): i.get("Value") for i in stk.get("CallbackMetadata", {}).get("Item", [])}
+        receipt = str(items.get("MpesaReceiptNumber") or checkout_id)
+        paid_amount = float(items.get("Amount") or tx["amount_kes"])
+        conn.execute(
+            "UPDATE mpesa_transactions SET status = '''completed''', mpesa_receipt = ?, amount_kes = ?, result_desc = ? WHERE checkout_request_id = ?",
+            (receipt, paid_amount, result_desc, checkout_id)
+        )
+        _credit_wallet(conn, tx["user_id"], "KES", paid_amount)
+    else:
+        conn.execute(
+            "UPDATE mpesa_transactions SET status = '''failed''', result_desc = ? WHERE checkout_request_id = ?",
+            (result_desc, checkout_id)
+        )
+    conn.commit()
+    conn.close()
+    return {"ResultCode": 0, "ResultDesc": "Callback reconciled"}
+
+@app.post("/api/trade/execute")
+async def execute_spot_trade(payload: dict):
+    user_id = payload.get("user_id")
+    side = (payload.get("side") or "BUY").upper()
+    base_asset = (payload.get("base_asset") or "USDT").upper()
+    quote_asset = (payload.get("quote_asset") or "KES").upper()
+    quote_amount = float(payload.get("amount_quote") or 0)
+
+    if side not in ("BUY", "SELL") or base_asset not in ("BTC", "ETH", "SOL", "USDT") or quote_asset not in ("KES", "USDT"):
+        raise HTTPException(status_code=400, detail="Unsupported trading pair.")
+    if quote_amount <= 0:
+        raise HTTPException(status_code=400, detail="Order amount must be greater than zero.")
+
+    prices = _get_live_prices()
+    unit_price = prices[base_asset]["kes"] if quote_asset == "KES" else prices[base_asset]["usd"]
+    base_qty = round(quote_amount / unit_price, 8)
+
+    conn = sqlite3.connect("nextrade.db")
+    conn.row_factory = sqlite3.Row
+    if side == "BUY":
+        row = conn.execute("SELECT balance FROM wallets WHERE user_id = ? AND asset = ?", (user_id, quote_asset)).fetchone()
+        avail = row["balance"] if row else 0.0
+        if avail < quote_amount:
+            conn.close()
+            raise HTTPException(status_code=400, detail=f"Insufficient {quote_asset} balance ({avail:.2f}). Deposit first.")
+        _credit_wallet(conn, user_id, quote_asset, -quote_amount)
+        _credit_wallet(conn, user_id, base_asset, base_qty)
+    else:
+        row = conn.execute("SELECT balance FROM wallets WHERE user_id = ? AND asset = ?", (user_id, base_asset)).fetchone()
+        avail = row["balance"] if row else 0.0
+        if avail < base_qty:
+            conn.close()
+            raise HTTPException(status_code=400, detail=f"Insufficient {base_asset} balance ({avail:.6f}).")
+        _credit_wallet(conn, user_id, base_asset, -base_qty)
+        _credit_wallet(conn, user_id, quote_asset, quote_amount)
+
+    conn.execute(
+        "INSERT INTO trade_orders (user_id, side, base_asset, quote_asset, amount_base, price_quote, total_quote) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (user_id, side, base_asset, quote_asset, base_qty, unit_price, quote_amount)
+    )
+    conn.commit()
+    conn.close()
+    return {"status": "filled", "side": side, "base_asset": base_asset, "amount_base": base_qty, "price_quote": unit_price, "total_quote": quote_amount}
+
+@app.post("/api/payments/withdraw")
+async def request_withdrawal(payload: dict):
+    user_id = payload.get("user_id")
+    asset = (payload.get("asset") or "KES").upper()
+    amount = float(payload.get("amount") or 0)
+    destination = (payload.get("destination") or "").strip()
+    pin = (payload.get("pin") or "").strip()
+
+    if amount <= 0 or not destination:
+        raise HTTPException(status_code=400, detail="Enter withdrawal amount and destination phone/wallet.")
+
+    conn = sqlite3.connect("nextrade.db")
+    conn.row_factory = sqlite3.Row
+    sec = conn.execute("SELECT withdrawal_pin_hash FROM user_security WHERE user_id = ?", (user_id,)).fetchone()
+    if not sec or not sec["withdrawal_pin_hash"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Set your 4-digit Withdrawal PIN in Security first.")
+    if _hash_secret(pin) != sec["withdrawal_pin_hash"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Invalid 4-digit Withdrawal PIN.")
+
+    w = conn.execute("SELECT balance FROM wallets WHERE user_id = ? AND asset = ?", (user_id, asset)).fetchone()
+    avail = w["balance"] if w else 0.0
+    if avail < amount:
+        conn.close()
+        raise HTTPException(status_code=400, detail=f"Insufficient {asset} balance.")
+
+    _credit_wallet(conn, user_id, asset, -amount)
+    conn.commit()
+    conn.close()
+    _log_security_event(user_id, f"Withdrawal Requested: {amount} {asset} -> {destination}")
+    if "notify_admin_new_signup" in globals():
+        notify_admin_new_signup(f"[WITHDRAWAL] User #{user_id}", f"{amount} {asset}", destination)
+    return {"status": "queued", "message": f"Withdrawal of {amount} {asset} to {destination} is processing."}
