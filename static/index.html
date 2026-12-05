@@ -1048,6 +1048,113 @@ function closeTrustModal() {
   document.getElementById("trustModal").classList.add("hidden");
 }
 </script>
+
+<!-- REFERRAL & REWARDS MODAL -->
+<div id="referModal" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:500px;max-height:90vh;overflow-y:auto;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <h2 style="margin:0;">Refer Friends & Earn KES</h2>
+      <button type="button" onclick="closeReferModal()" style="background:none;border:none;color:#8a9bb5;font-size:24px;cursor:pointer;line-height:1;">&times;</button>
+    </div>
+    <p style="color:#94a3b8;font-size:13px;margin-top:4px;">Share your invite link. When a friend joins and applies your code, you both earn an instant KES wallet bonus.</p>
+    <div id="refStatusMsg" style="font-size:13px;color:#38bdf8;margin-bottom:8px;"></div>
+
+    <div style="background:rgba(15,23,42,0.75);border:1px solid #1e293b;border-radius:10px;padding:12px;margin-bottom:12px;">
+      <div style="font-size:12px;color:#94a3b8;">Your Personal Invite Link</div>
+      <div style="display:flex;gap:8px;margin-top:6px;">
+        <input type="text" id="myReferralLinkInput" readonly style="font-size:12px;" />
+        <button type="button" class="btn" onclick="copyReferralLink()">Copy</button>
+      </div>
+      <div id="refStatsLine" style="font-size:12px;color:#22c55e;margin-top:8px;">Loading referral stats...</div>
+    </div>
+
+    <div style="background:rgba(15,23,42,0.75);border:1px solid #1e293b;border-radius:10px;padding:12px;margin-bottom:12px;">
+      <strong style="font-size:13px;">Have an Invite Code? Claim Your Bonus</strong>
+      <div style="display:flex;gap:8px;margin-top:6px;">
+        <input type="text" id="claimRefCodeInput" placeholder="e.g. NT1A4B2" style="text-transform:uppercase;" />
+        <button type="button" class="btn btn-outline" onclick="submitClaimReferral()">Claim</button>
+      </div>
+    </div>
+
+    <div style="background:rgba(15,23,42,0.75);border:1px solid #1e293b;border-radius:10px;padding:12px;">
+      <strong style="font-size:13px;">Invited Friends</strong>
+      <div id="invitedFriendsList" style="font-size:12px;color:#cbd5e1;margin-top:6px;">No invited friends yet.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+// Capture ?ref=CODE from URL automatically when a visitor lands via a referral link
+(function captureUrlReferral() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const ref = params.get("ref");
+    if (ref) localStorage.setItem("nextrade_pending_ref", ref.trim().toUpperCase());
+  } catch (e) {}
+})();
+
+async function openReferModal() {
+  if (!currentUser || !currentUser.user_id) {
+    openAuthModal();
+    return;
+  }
+  document.getElementById("refStatusMsg").innerText = "";
+  const pending = localStorage.getItem("nextrade_pending_ref");
+  if (pending) document.getElementById("claimRefCodeInput").value = pending;
+  document.getElementById("referModal").classList.remove("hidden");
+  await loadReferralDashboard();
+}
+
+function closeReferModal() {
+  document.getElementById("referModal").classList.add("hidden");
+}
+
+async function loadReferralDashboard() {
+  const res = await fetch(`/api/referrals/${currentUser.user_id}`);
+  if (!res.ok) return;
+  const d = await res.json();
+  document.getElementById("myReferralLinkInput").value = d.referral_link;
+  document.getElementById("refStatsLine").innerText =
+    `Code: ${d.referral_code} • Invited: ${d.total_invited} • Total Earned: ${Number(d.total_earned_kes).toLocaleString()} KES (${d.bonus_per_invite_kes} KES/invite)`;
+  const list = document.getElementById("invitedFriendsList");
+  if (!d.invited_users || d.invited_users.length === 0) {
+    list.innerText = "Share your link above to start earning bonuses.";
+  } else {
+    list.innerHTML = d.invited_users.map(u =>
+      `<div>• <strong>${u.full_name || 'Trader #' + u.id}</strong> — Bonus: +${u.bonus_kes} KES (${u.created_at})</div>`
+    ).join("");
+  }
+}
+
+function copyReferralLink() {
+  const inp = document.getElementById("myReferralLinkInput");
+  inp.select();
+  navigator.clipboard.writeText(inp.value);
+  const msg = document.getElementById("refStatusMsg");
+  msg.style.color = "#22c55e";
+  msg.innerText = "Referral link copied to clipboard!";
+}
+
+async function submitClaimReferral() {
+  const msg = document.getElementById("refStatusMsg");
+  const code = document.getElementById("claimRefCodeInput").value.trim().toUpperCase();
+  const res = await fetch("/api/referrals/claim", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: currentUser.user_id, referral_code: code })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    msg.style.color = "#ef4444";
+    msg.innerText = data.detail || "Could not apply code.";
+    return;
+  }
+  localStorage.removeItem("nextrade_pending_ref");
+  msg.style.color = "#22c55e";
+  msg.innerText = data.message;
+  await loadReferralDashboard();
+}
+</script>
 </body>
 </html>
 ="margin-bottom: 8px;">Recent Orders</h3>

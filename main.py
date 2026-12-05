@@ -1216,3 +1216,100 @@ async def get_unified_ledger(user_id: int):
         "deposits": deposits,
         "trades": trades
     }
+
+
+# --- USER REFERRAL & REWARDS SYSTEM ---
+import secrets
+
+def _init_referral_tables():
+    conn = sqlite3.connect("nextrade.db")
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN referral_code TEXT")
+    except Exception:
+        pass
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN referred_by INTEGER")
+    except Exception:
+        pass
+    conn.execute("""CREATE TABLE IF NOT EXISTS referral_rewards (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        referrer_id INTEGER,
+        referred_user_id INTEGER UNIQUE,
+        bonus_kes REAL DEFAULT 250.0,
+        status TEXT DEFAULT 'credited',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    # Backfill codes for existing users
+    rows = conn.execute("SELECT id FROM users WHERE referral_code IS NULL OR referral_code = ''").fetchall()
+    for (uid,) in rows:
+        code = f"NT{uid}{secrets.token_hex(2).upper()}"
+        conn.execute("UPDATE users SET referral_code = ? WHERE id = ?", (code, uid))
+    conn.commit()
+    conn.close()
+
+_init_referral_tables()
+
+def _ensure_user_ref_code(conn, user_id: int) -> str:
+    row = conn.execute("SELECT referral_code FROM users WHERE id = ?", (user_id,)).fetchone()
+    if row and row[0]:
+        return row[0]
+    code = f"NT{user_id}{secrets.token_hex(2).upper()}"
+    conn.execute("UPDATE users SET referral_code = ? WHERE id = ?", (code, user_id))
+    return code
+
+@app.get("/api/referrals/{user_id}")
+async def get_referral_dashboard(user_id: int):
+    conn = sqlite3.connect("nextrade.db")
+    conn.row_factory = sqlite3.Row
+    code = _ensure_user_ref_code(conn, user_id)
+    conn.commit()
+    invited = [dict(r) for r in conn.execute(
+        "SELECT u.id, u.full_name, u.kyc_status, COALESCE(rr.bonus_kes, 0) AS bonus_kes, u.created_at "
+        "FROM users u LEFT JOIN referral_rewards rr ON rr.referred_user_id = u.id "
+        "WHERE u.referred_by = ? ORDER BY u.id DESC",
+        (user_id,)
+    ).fetchall()]
+    total_earned = sum(float(x["bonus_kes"]) for x in invited)
+    conn.close()
+    return {
+        "user_id": user_id,
+        "referral_code": code,
+        "referral_link": f"https://nextrade-y6ht.onrender.com/?ref={code}",
+        "bonus_per_invite_kes": float(os.getenv("REFERRAL_BONUS_KES", "250")),
+        "total_invited": len(invited),
+        "total_earned_kes": total_earned,
+        "invited_users": invited
+    }
+
+@app.post("/api/referrals/claim")
+async def claim_referral_code(payload: dict):
+    user_id = payload.get("user_id")
+    code = (payload.get("referral_code") or "").strip().upper()
+    if not (user_id and code):
+        raise HTTPException(status_code=400, detail="User ID and referral code are required.")
+    conn = sqlite3.connect("nextrade.db")
+    conn.row_factory = sqlite3.Row
+    me = conn.execute("SELECT id, referred_by FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not me:
+        conn.close()
+        raise HTTPException(status_code=404, detail="User not found.")
+    if me["referred_by"]:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Referral code already applied to your account.")
+    inviter = conn.execute("SELECT id, full_name FROM users WHERE UPPER(referral_code) = ?", (code,)).fetchone()
+    if not inviter or inviter["id"] == user_id:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Invalid or self-referral code.")
+
+    bonus_kes = float(os.getenv("REFERRAL_BONUS_KES", "250"))
+    conn.execute("UPDATE users SET referred_by = ? WHERE id = ?", (inviter["id"], user_id))
+    conn.execute(
+        "INSERT OR IGNORE INTO referral_rewards (referrer_id, referred_user_id, bonus_kes, status) VALUES (?, ?, ?, 'credited')",
+        (inviter["id"], user_id, bonus_kes)
+    )
+    if "_credit_wallet" in globals():
+        _credit_wallet(conn, inviter["id"], "KES", bonus_kes)
+        _credit_wallet(conn, user_id, "KES", bonus_kes)
+    conn.commit()
+    conn.close()
+    return {"status": "credited", "message": f"Code {code} applied! Both you and {inviter['full_name']} earned {bonus_kes:.0f} KES."}
