@@ -699,7 +699,7 @@ async def submit_kyc(payload: dict):
     user_id = payload.get("user_id")
     full_name = (payload.get("full_name") or "").strip()
     country = (payload.get("country") or "Kenya").strip()
-    id_type = (payload.get("id_type") or "NATIONAL_ID").strip()
+    id_type = (payload.get("id_type") or "NATIONAL_IDENTITY").strip()
     id_number = (payload.get("id_number") or "").strip()
     id_front = payload.get("id_front_image") or ""
     selfie = payload.get("selfie_image") or ""

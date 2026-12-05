@@ -434,7 +434,25 @@
 
   function openAuthModal() { document.getElementById('authModal').classList.remove('hidden'); }
   function closeAuthModal() { document.getElementById('authModal').classList.add('hidden'); }
-  function openKycModal() {
+  
+function updateKycDocLabel() {
+  const t = document.getElementById("kycIdType").value;
+  const numLbl = document.getElementById("kycDocNumLabel");
+  const fileLbl = document.getElementById("kycDocFileLabel");
+  if (!numLbl || !fileLbl) return;
+  if (t === "DRIVING_LICENCE") {
+    numLbl.innerText = "Driving Licence Number";
+    fileLbl.innerText = "Upload Driving Licence Photo";
+  } else if (t === "CERTIFICATE_OF_MIGRATION") {
+    numLbl.innerText = "Certificate of Migration Number";
+    fileLbl.innerText = "Upload Certificate of Migration Photo";
+  } else {
+    numLbl.innerText = "National Identity Number";
+    fileLbl.innerText = "Upload National Identity Photo";
+  }
+}
+
+function openKycModal() {
     if (currentUser) document.getElementById('kycFullName').value = currentUser.full_name || '';
     document.getElementById('kycModal').classList.remove('hidden');
   }
