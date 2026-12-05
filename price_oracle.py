@@ -96,12 +96,29 @@ def _poll_bitvalve():
         res["SOL"] = float(data.get("SOL", {}).get("USD") or data.get("sol_usd"))
     return "BitValve", res
 
+
+def _poll_kraken():
+    data = _fetch_json("https://api.kraken.com/0/public/Ticker?pair=XBTUSD,ETHUSD,SOLUSD", timeout=4)["result"]
+    return "Kraken", {
+        "BTC": float(data["XXBTZUSD"]["c"][0]),
+        "ETH": float(data["XETHZUSD"]["c"][0]),
+        "SOL": float(data["SOLUSD"]["c"][0])
+    }
+
+def _poll_coingecko():
+    cg = _fetch_json("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana&vs_currencies=usd", timeout=4)
+    return "CoinGecko", {
+        "BTC": float(cg["bitcoin"]["usd"]),
+        "ETH": float(cg["ethereum"]["usd"]),
+        "SOL": float(cg["solana"]["usd"])
+    }
+
 def get_consensus_prices(require_fresh: bool = False):
     now = time.time()
     if _PRICE_CACHE["data"] and (now - _PRICE_CACHE["ts"]) < 10:
         return _PRICE_CACHE["data"]
 
-    pollers = [_poll_binance, _poll_bybit, _poll_kucoin, _poll_coinbase, _poll_derive, _poll_metamask, _poll_bitvalve]
+    pollers = [_poll_binance, _poll_bybit, _poll_kucoin, _poll_coinbase, _poll_derive, _poll_metamask, _poll_bitvalve, _poll_kraken, _poll_coingecko]
     active_sources = []
     quotes = {"BTC": [], "ETH": [], "SOL": []}
     btc_chg, eth_chg = 0.0, 0.0
