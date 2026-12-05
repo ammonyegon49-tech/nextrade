@@ -638,3 +638,127 @@ async def verify_withdrawal_pin(payload: dict):
     if _hash_secret(pin) != row[0]:
         raise HTTPException(status_code=403, detail="Incorrect 4-digit Withdrawal PIN.")
     return {"status": "verified"}
+
+
+# --- REAL IDENTITY CHECKS (KYC SUBMISSION, REGISTRY API & ADMIN REVIEW) ---
+import urllib.request, json
+
+def _init_kyc_table():
+    conn = sqlite3.connect("nextrade.db")
+    conn.execute("""CREATE TABLE IF NOT EXISTS kyc_submissions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        full_name TEXT,
+        country TEXT DEFAULT 'Kenya',
+        id_type TEXT,
+        id_number TEXT,
+        id_front_image TEXT,
+        selfie_image TEXT,
+        status TEXT DEFAULT 'pending',
+        provider_note TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN kyc_status TEXT DEFAULT 'unverified'")
+    except Exception:
+        pass
+    conn.commit()
+    conn.close()
+
+_init_kyc_table()
+
+def _verify_with_prembly(country: str, id_type: str, id_number: str, full_name: str):
+    api_key = os.getenv("PREMBLY_API_KEY", "").strip()
+    if not api_key:
+        return None
+    parts = (full_name or "").strip().split()
+    first_name = parts[0] if parts else ""
+    last_name = parts[-1] if len(parts) > 1 else first_name
+    endpoint = "https://api.prembly.com/api/v1/verification/api/ke_national_id/"
+    req_body = json.dumps({
+        "id_number": id_number,
+        "first_name": first_name,
+        "last_name": last_name
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=req_body,
+        headers={"X-API-Key": api_key, "Content-Type": "application/json"},
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            verified = bool(data.get("status")) and data.get("response_code") in ("00", "01")
+            return {"verified": verified, "note": data.get("detail", "Prembly registry check completed")}
+    except Exception as e:
+        return {"verified": False, "note": f"Provider fallback to manual review: {e}"}
+
+@app.post("/api/kyc/submit")
+async def submit_kyc(payload: dict):
+    user_id = payload.get("user_id")
+    full_name = (payload.get("full_name") or "").strip()
+    country = (payload.get("country") or "Kenya").strip()
+    id_type = (payload.get("id_type") or "NATIONAL_ID").strip()
+    id_number = (payload.get("id_number") or "").strip()
+    id_front = payload.get("id_front_image") or ""
+    selfie = payload.get("selfie_image") or ""
+
+    if not (user_id and full_name and id_number):
+        raise HTTPException(status_code=400, detail="Full name and ID/Passport number are required.")
+
+    status = "pending"
+    note = "Awaiting admin or automated verification"
+
+    if country.lower() == "kenya" and id_type == "NATIONAL_ID":
+        provider_res = _verify_with_prembly(country, id_type, id_number, full_name)
+        if provider_res is not None:
+            note = provider_res["note"]
+            if provider_res["verified"]:
+                status = "verified"
+
+    conn = sqlite3.connect("nextrade.db")
+    conn.execute(
+        "INSERT INTO kyc_submissions (user_id, full_name, country, id_type, id_number, id_front_image, selfie_image, status, provider_note) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (user_id, full_name, country, id_type, id_number, id_front, selfie, status, note)
+    )
+    conn.execute("UPDATE users SET kyc_status = ? WHERE id = ?", (status, user_id))
+    conn.commit()
+    conn.close()
+
+    if "notify_admin_new_signup" in globals():
+        notify_admin_new_signup(f"[KYC {status.upper()}] {full_name}", f"ID: {id_type} {id_number}", country)
+
+    return {"status": status, "message": "Identity verified instantly!" if status == "verified" else "Documents submitted for identity verification."}
+
+@app.get("/api/admin/kyc")
+async def list_kyc_submissions(key: str = ""):
+    if key != os.getenv("ADMIN_KEY", "Admin@2026"):
+        raise HTTPException(status_code=403, detail="Unauthorized admin key")
+    conn = sqlite3.connect("nextrade.db")
+    conn.row_factory = sqlite3.Row
+    rows = [dict(r) for r in conn.execute(
+        "SELECT id, user_id, full_name, country, id_type, id_number, status, provider_note, created_at FROM kyc_submissions ORDER BY id DESC"
+    ).fetchall()]
+    conn.close()
+    return {"total": len(rows), "submissions": rows}
+
+@app.post("/api/admin/kyc/decision")
+async def decide_kyc(payload: dict):
+    if payload.get("key") != os.getenv("ADMIN_KEY", "Admin@2026"):
+        raise HTTPException(status_code=403, detail="Unauthorized admin key")
+    sub_id = payload.get("submission_id")
+    decision = payload.get("decision") # verified or rejected
+    if decision not in ("verified", "rejected"):
+        raise HTTPException(status_code=400, detail="Decision must be verified or rejected")
+    conn = sqlite3.connect("nextrade.db")
+    row = conn.execute("SELECT user_id FROM kyc_submissions WHERE id = ?", (sub_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Submission not found")
+    conn.execute("UPDATE kyc_submissions SET status = ? WHERE id = ?", (decision, sub_id))
+    conn.execute("UPDATE users SET kyc_status = ? WHERE id = ?", (decision, row[0]))
+    conn.commit()
+    conn.close()
+    return {"status": decision, "user_id": row[0]}
